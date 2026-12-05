@@ -20,3 +20,5 @@ Production mode first asks the engine (`POST /api/gate/check`, GitHub OIDC token
 ## Publishing
 
 Run `pnpm platform:publish-templates --owner <org-or-user>` from the repository root (see `templates/PUBLISHING.md`). It pushes this directory as the root of `<owner>/deploy-action` (public) and moves the `v1` tag to the new commit, so fixes ship to every site under `v1`; then it publishes the site template pointing at `<owner>/deploy-action@v1`.
+
+When the repository's wrangler config still names the worker `__WORKER_NAME__` (the template's "Initial commit", pushed seconds before NicheSpur commits the real name and dispatches the first deploy itself), the action prints a Chinese notice, sets the output `skipped=true` and ends successfully: nothing is deployed and nothing is reported to NicheSpur. Detection is `scripts/placeholder-name.sh` (only the `"name"` key counts, not comments).

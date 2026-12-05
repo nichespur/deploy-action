@@ -43,8 +43,27 @@ runs:
           *) echo "::error::mode must be 'production' or 'preview'"; exit 1 ;;
         esac
 
+    - name: Check worker name
+      id: placeholder
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        # A repo generated from a template starts with GitHub's "Initial commit", whose push runs
+        # this workflow while the worker name is still the placeholder. Seconds later NicheSpur
+        # commits the real name ([skip ci]) and starts the first deploy itself, so this run must
+        # neither deploy (wrangler rejects the placeholder) nor report anything.
+        if bash "$ACTION_PATH/scripts/placeholder-name.sh" .; then
+          echo "::notice::NicheSpur 还在设置这个仓库（网站名还没写进 wrangler 配置），这次运行跳过，不是出错。设置完成后 NicheSpur 会自动发起部署。"
+          echo "skipped=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Check repository configuration
       id: configured
+      if: steps.placeholder.outputs.skipped != 'true'
       shell: bash
       env:
         CF_TOKEN: ${{ inputs.cloudflare-api-token }}
@@ -60,7 +79,7 @@ runs:
 
     - name: Check engine URL
       id: engine
-      if: steps.configured.outputs.configured == 'true'
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true'
       shell: bash
       env:
         ENGINE_URL: ${{ inputs.engine-url }}
@@ -75,7 +94,7 @@ runs:
 
     - name: Get OIDC token
       id: oidc
-      if: steps.configured.outputs.configured == 'true'
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -83,7 +102,7 @@ runs:
         echo "token=$token" >> "$GITHUB_OUTPUT"
 
     - name: Gate check
-      if: steps.configured.outputs.configured == 'true' && inputs.mode == 'production'
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true' && inputs.mode == 'production'
       shell: bash
       env:
         ENGINE_URL: ${{ inputs.engine-url }}
@@ -113,7 +132,7 @@ runs:
         echo "Gate passed."
 
     - name: Build
-      if: steps.configured.outputs.configured == 'true'
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -126,7 +145,7 @@ runs:
 
     - name: Deploy
       id: deploy
-      if: steps.configured.outputs.configured == 'true'
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true'
       shell: bash
       env:
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
@@ -167,7 +186,7 @@ runs:
 
     - name: Report to NicheSpur
       # Runs after success or failure, but not for a cancelled run (a superseded preview is not a failure).
-      if: ${{ !cancelled() && steps.configured.outputs.configured == 'true' }}
+      if: ${{ !cancelled() && steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true' }}
       continue-on-error: true
       shell: bash
       env:
@@ -198,7 +217,7 @@ runs:
 
     - name: Comment preview URL
       continue-on-error: true
-      if: steps.configured.outputs.configured == 'true' && inputs.mode == 'preview' && steps.deploy.outcome == 'success' && steps.deploy.outputs.url != '' && inputs.github-token != ''
+      if: steps.placeholder.outputs.skipped != 'true' && steps.configured.outputs.configured == 'true' && inputs.mode == 'preview' && steps.deploy.outcome == 'success' && steps.deploy.outputs.url != '' && inputs.github-token != ''
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
