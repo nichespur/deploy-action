@@ -1,0 +1,218 @@
+name: NicheSpur Deploy
+description: Gate (production only), deploy to the user's Cloudflare, report to NicheSpur, and comment the preview URL on PRs.
+
+inputs:
+  mode:
+    description: "production or preview"
+    required: true
+  alias:
+    description: "Preview alias (preview mode), e.g. pr-12"
+    required: false
+    default: ""
+  cloudflare-api-token:
+    description: "Cloudflare API token (pass secrets.CLOUDFLARE_API_TOKEN). Empty means the repo is not configured yet: the action skips everything."
+    required: false
+    default: ""
+  cloudflare-account-id:
+    description: "Cloudflare account ID (pass secrets.CLOUDFLARE_ACCOUNT_ID)"
+    required: true
+  github-token:
+    description: "Token used to comment on the PR (pass github.token)"
+    required: false
+    default: ""
+  engine-url:
+    description: "NicheSpur base URL (pass vars.NICHESPUR_URL; the engine writes this repository variable when it creates the site). Empty fails the run: there is no fallback."
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        ALIAS: ${{ inputs.alias }}
+      run: |
+        set -euo pipefail
+        case "$MODE" in
+          production) ;;
+          preview)
+            if [[ ! "$ALIAS" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+              echo "::error::preview mode requires a valid 'alias' input"; exit 1
+            fi ;;
+          *) echo "::error::mode must be 'production' or 'preview'"; exit 1 ;;
+        esac
+
+    - name: Check repository configuration
+      id: configured
+      shell: bash
+      env:
+        CF_TOKEN: ${{ inputs.cloudflare-api-token }}
+      run: |
+        set -euo pipefail
+        # The template's first generated commit runs before NicheSpur has written the secrets.
+        if [ -z "$CF_TOKEN" ]; then
+          echo "::notice::仓库还没配置好，引擎会在配置完成后自动部署"
+          echo "configured=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Check engine URL
+      id: engine
+      if: steps.configured.outputs.configured == 'true'
+      shell: bash
+      env:
+        ENGINE_URL: ${{ inputs.engine-url }}
+      run: |
+        set -euo pipefail
+        # Fail closed: without the engine there is no gate check and no report.
+        if [ -z "$ENGINE_URL" ]; then
+          echo "::error::缺少 NicheSpur 地址（engine-url 为空）。请确认仓库变量 NICHESPUR_URL 存在（Settings → Secrets and variables → Actions → Variables），或回到 NicheSpur 重新运行网站创建。为安全起见，本次不部署。"
+          exit 1
+        fi
+        echo "Engine: $ENGINE_URL"
+
+    - name: Get OIDC token
+      id: oidc
+      if: steps.configured.outputs.configured == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        token=$(bash "${{ github.action_path }}/scripts/oidc-token.sh")
+        echo "token=$token" >> "$GITHUB_OUTPUT"
+
+    - name: Gate check
+      if: steps.configured.outputs.configured == 'true' && inputs.mode == 'production'
+      shell: bash
+      env:
+        ENGINE_URL: ${{ inputs.engine-url }}
+        OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
+      run: |
+        set -euo pipefail
+        body=$(jq -nc --arg sha "$GITHUB_SHA" '{sha: $sha}')
+        resp_file="$RUNNER_TEMP/nichespur-gate.json"
+        # No -f: the HTTP status is reported, so NicheSpur can tell "rejected" (4xx) from
+        # "unreachable" (no connection, 5xx). Anything but 200 still refuses to deploy.
+        if ! http_code=$(curl -sS -o "$resp_file" -w '%{http_code}' -X POST "${ENGINE_URL}/api/gate/check" \
+          -H "Authorization: Bearer $OIDC_TOKEN" \
+          -H "Content-Type: application/json" -d "$body"); then
+          echo "::error::Gate check call failed (could not connect); refusing to deploy."
+          exit 1
+        fi
+        if [ "$http_code" != "200" ]; then
+          echo "::error::Gate check call failed (HTTP $http_code); refusing to deploy."
+          exit 1
+        fi
+        resp=$(cat "$resp_file")
+        if [ "$(echo "$resp" | jq -r '.allowed')" != "true" ]; then
+          echo "::error::Deployment blocked by NicheSpur gate:"
+          echo "$resp" | jq -r '(((.failures // []) | map(.reason // .id)) | if length == 0 then ["未提供原因"] else . end)[] | "  - \(.)"'
+          exit 1
+        fi
+        echo "Gate passed."
+
+    - name: Build
+      if: steps.configured.outputs.configured == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -f package.json ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+          npm install
+          npm run build
+        else
+          echo "No build script; skipping build."
+        fi
+
+    - name: Deploy
+      id: deploy
+      if: steps.configured.outputs.configured == 'true'
+      shell: bash
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+        MODE: ${{ inputs.mode }}
+        ALIAS: ${{ inputs.alias }}
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/wrangler-output.txt"
+        status=0
+        if [ "$MODE" = "production" ]; then
+          npx --yes wrangler@4 deploy 2>&1 | tee "$out" || status=$?
+        else
+          npx --yes wrangler@4 versions upload --preview-alias "$ALIAS" 2>&1 | tee "$out" || status=$?
+        fi
+        if [ "$status" -ne 0 ]; then
+          if [ "$MODE" = "preview" ] && grep -qiE "script not found|does not exist|workers\.api\.error\.script_not_found|10007" "$out"; then
+            echo "::error::预览失败：这个 Worker 还没有部署过。NicheSpur 会在创建网站时完成首次正式部署，请先确认首次部署已成功，再重新运行预览。"
+          elif grep -qiE "\[code: (10000|10001|9109)\]|Authentication error" "$out"; then
+            echo "::error::Cloudflare 拒绝了部署令牌（Authentication error）：令牌无效、过期或权限不够。请在 NicheSpur 重新连接 Cloudflare，再点“修复设置并重新部署”。"
+          else
+            echo "::error::部署失败，请查看上方 wrangler 输出。"
+          fi
+          exit "$status"
+        fi
+        url_re='https://[^[:space:]"]+workers\.dev[^[:space:]"]*'
+        url=""
+        if [ "$MODE" = "preview" ]; then
+          url=$(grep -iE "alias" "$out" | grep -oE "$url_re" | head -n1 || true)
+        fi
+        if [ -z "$url" ]; then
+          url=$(grep -oE "$url_re" "$out" | head -n1 || true)
+        fi
+        if [ -z "$url" ]; then
+          echo "::warning::未能从 wrangler 输出中解析出网址。"
+        fi
+        echo "url=$url" >> "$GITHUB_OUTPUT"
+
+    - name: Report to NicheSpur
+      # Runs after success or failure, but not for a cancelled run (a superseded preview is not a failure).
+      if: ${{ !cancelled() && steps.configured.outputs.configured == 'true' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        ENGINE_URL: ${{ inputs.engine-url }}
+        MODE: ${{ inputs.mode }}
+        DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+        PR_NUMBER: ${{ github.event.number }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        report() {
+          # Fresh token: the one from the first step may have expired during a long build.
+          local token status body
+          token=$(bash "$ACTION_PATH/scripts/oidc-token.sh") || return 1
+          status=failure
+          [ "$DEPLOY_OUTCOME" = "success" ] && status=success
+          body=$(jq -nc --arg kind "$MODE" --arg sha "$GITHUB_SHA" --arg pr "$PR_NUMBER" \
+            --arg url "$DEPLOY_URL" --arg status "$status" \
+            '{kind: $kind, sha: $sha, status: $status}
+             + (if $url == "" then {} else {url: $url} end)
+             + (if $pr == "" then {} else {pr: ($pr | tonumber)} end)')
+          curl -fsS -X POST "${ENGINE_URL}/api/deployments/report" \
+            -H "Authorization: Bearer $token" \
+            -H "Content-Type: application/json" -d "$body" >/dev/null
+        }
+        report || echo "::warning::Failed to report deployment to NicheSpur."
+
+    - name: Comment preview URL
+      continue-on-error: true
+      if: steps.configured.outputs.configured == 'true' && inputs.mode == 'preview' && steps.deploy.outcome == 'success' && steps.deploy.outputs.url != '' && inputs.github-token != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+        PR_NUMBER: ${{ github.event.number }}
+      run: |
+        set -euo pipefail
+        marker='<!-- nichespur-preview -->'
+        body=$(printf '%s\n预览已部署：%s\n\n注意：预览网址是公开的，任何知道链接的人都能访问。' \
+          "$marker" "$DEPLOY_URL")
+        id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq "[.[] | select(.user.type == \"Bot\" and (.body | contains(\"${marker}\")))][0].id // empty" | head -n1 || true)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -f body="$body" >/dev/null
+        else
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$body" >/dev/null
+        fi
